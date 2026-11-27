@@ -9,6 +9,7 @@ from pathlib import Path
 
 from spiceagent.raw_parser import parse_raw_file
 from spiceagent.runner import check_ngspice, run_netlist, run_netlist_file
+from spiceagent.response import DEFAULT_MAX_RESPONSE_CHARS
 from spiceagent.server import DEFAULT_MAX_RUNS, SpiceAgentServer
 
 
@@ -37,6 +38,20 @@ def _add_serve_options(parser: argparse.ArgumentParser, *, dest_prefix: str) -> 
         metavar="DIR",
         dest=f"{dest_prefix}allow_paths",
         help="Extra directory tree tool paths may point into (repeatable), e.g. --allow-path /tmp.",
+    )
+    parser.add_argument(
+        "--allow-control",
+        action="store_true",
+        default=None,
+        dest=f"{dest_prefix}allow_control",
+        help="Permit .control blocks / *ng_script netlists (they can run shell commands; trusted use only).",
+    )
+    parser.add_argument(
+        "--max-response-chars",
+        type=int,
+        default=None,
+        dest=f"{dest_prefix}max_response_chars",
+        help=f"Tool response size budget in characters (default {DEFAULT_MAX_RESPONSE_CHARS}).",
     )
     parser.add_argument(
         "--max-runs",
@@ -114,6 +129,12 @@ def main(argv: list[str] | None = None) -> int:
             allow_outside_workspace=allow_outside,
             allowed_paths=(getattr(args, "sub_allow_paths", None) or []) + (args.allow_paths or []),
             max_runs=DEFAULT_MAX_RUNS if max_runs is None else max_runs,
+            allow_control=bool(getattr(args, "sub_allow_control", None) or args.allow_control),
+            max_response_chars=(
+                getattr(args, "sub_max_response_chars", None)
+                or args.max_response_chars
+                or DEFAULT_MAX_RESPONSE_CHARS
+            ),
         )
         server.serve_stdio()
         return 0

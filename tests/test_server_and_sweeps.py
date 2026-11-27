@@ -281,24 +281,28 @@ class ServerAndSweepsTests(unittest.TestCase):
         self.assertIn("expected_ratio_param", res["points"][0]["metrics"]["warning"])
         self.assertEqual(res["points"][0]["metrics"]["i_ref_source"], "netlist:iref")
 
+        # Metric-config mistakes abort the sweep at the first point instead of being
+        # repeated for every point after all simulations ran.
         res = self.server.call_tool(
             "run_parameter_sweep",
             {
                 "netlist": mirror,
-                "parameters": {"n": [1]},
+                "parameters": {"n": [1, 2, 3]},
                 "analysis": "current_mirror",
                 "metric_config": {"expected_ratio_param": "ratio"},
             },
-        )["structuredContent"]
-        self.assertFalse(res["points"][0]["success"])
-        self.assertIn("known: iref, n, w_ref", res["points"][0]["errors"][-1])
+        )
+        self.assertTrue(res["isError"])
+        self.assertIn("Sweep aborted at point 0", res["content"][0]["text"])
+        self.assertIn("known: iref, n, w_ref", res["content"][0]["text"])
 
         res = self.server.call_tool(
             "run_parameter_sweep",
             {"netlist": mirror, "parameters": {"n": [1]}, "analysis": "current_mirror",
              "metric_config": {"iout_var": "i(nope)"}},
-        )["structuredContent"]
-        self.assertIn("'i(nope)' not found", res["points"][0]["errors"][-1])
+        )
+        self.assertTrue(res["isError"])
+        self.assertIn("'i(nope)' not found", res["content"][0]["text"])
 
     def test_sweep_best_point_criterion_and_bad_analysis(self) -> None:
         res = self.server.call_tool(

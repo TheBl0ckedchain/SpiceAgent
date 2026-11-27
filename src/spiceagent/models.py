@@ -139,6 +139,8 @@ class InverterMetrics:
     nm_l: float | None
     max_dc_gain: float
     target_v_m_error: float | None = None
+    max_dc_gain_resolved: bool | None = None
+    dc_step: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

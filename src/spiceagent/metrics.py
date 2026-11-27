@@ -8,6 +8,9 @@ from typing import Sequence
 from spiceagent.models import AcMetrics, CurrentMirrorMetrics, InverterMetrics
 
 
+HALF_POWER_DB = 10.0 * math.log10(2.0)  # 3.0103 dB
+
+
 def _sort_paired(xs: Sequence[float], ys: Sequence[float]) -> tuple[list[float], list[float]]:
     if len(xs) != len(ys):
         raise ValueError(f"Vector length mismatch: {len(xs)} vs {len(ys)}")
@@ -92,6 +95,10 @@ def extract_inverter_metrics(
 
     slopes = _finite_difference(xs, ys)
     max_dc_gain = float(max(-s for s in slopes))
+    # The peak-gain region of a high-gain VTC is only ~vdd/gain wide. If fewer than three
+    # samples sit near the peak, the finite-difference gain is limited by the sweep step.
+    near_peak = sum(1 for s in slopes if -s >= 0.9 * max_dc_gain)
+    gain_resolved = near_peak >= 3
 
     # Unity-slope points where dV_out/dV_in == -1
     unity_crossings = _find_crossings(xs, slopes, -1.0)
@@ -125,7 +132,17 @@ def extract_inverter_metrics(
         nm_l=nm_l,
         max_dc_gain=max_dc_gain,
         target_v_m_error=target_err,
+        max_dc_gain_resolved=gain_resolved,
+        dc_step=float(min(b - a for a, b in zip(xs, xs[1:]) if b > a)) if len(xs) > 1 else None,
     )
+
+
+def peak_inverting_gain(vin: Sequence[float], vout: Sequence[float]) -> tuple[float, bool]:
+    """Return (max -dVout/dVin, resolved) where `resolved` means >= 3 samples near the peak."""
+    xs, ys = _sort_paired(vin, vout)
+    slopes = _finite_difference(xs, ys)
+    gain = float(max(-s for s in slopes))
+    return gain, sum(1 for s in slopes if -s >= 0.9 * gain) >= 3
 
 
 def extract_ac_metrics(
@@ -172,7 +189,8 @@ def extract_ac_metrics(
     peak_gain_db = float(gains_db[peak_idx])
 
     ref_db = dc_gain_db if dc_gain_db >= peak_gain_db - 0.5 else peak_gain_db
-    target_3db = ref_db - 3.0
+    # Half-power point: |H| = |H_ref| / sqrt(2), i.e. -3.0103 dB.
+    target_3db = ref_db - HALF_POWER_DB
     search_start = 0 if dc_gain_db >= peak_gain_db - 0.5 else peak_idx
 
     f_3db_hz: float | None = None

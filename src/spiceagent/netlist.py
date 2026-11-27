@@ -209,6 +209,66 @@ def extract_param_values(netlist_text: str) -> dict[str, float]:
     return values
 
 
+_FILE_PARAM_RE = re.compile(r"\b([A-Za-z_]*file)(\s*=\s*)(\"[^\"]*\"|'[^']*'|[^\s()]+)", re.IGNORECASE)
+
+
+def _absolutize_file_params(line: str, base: Path) -> str:
+    """Rewrite relative `file=` / `input_file=` values (PWL, filesource, ...) against `base`."""
+    if line.lstrip().startswith("*") or "file" not in line.lower():
+        return line
+
+    def repl(match: re.Match[str]) -> str:
+        token = match.group(3)
+        quoted = len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'"
+        text = token[1:-1] if quoted else token
+        if not text or text.startswith("{") or Path(text).expanduser().is_absolute():
+            return match.group(0)
+        resolved = (base / Path(text).expanduser()).resolve()
+        return f'{match.group(1)}{match.group(2)}"{resolved}"'
+
+    return _FILE_PARAM_RE.sub(repl, line)
+
+
+_BRACE_EXPR_RE = re.compile(r"\{([^{}]*)\}|'([^']*)'")
+_IDENT_RE = re.compile(r"(?<![\w.])[A-Za-z_][A-Za-z0-9_]*")
+
+
+def known_parameter_names(netlist_text: str) -> set[str]:
+    """Names a `.param` override can meaningfully target (lower-cased).
+
+    That is every name defined by a `.param` statement (anywhere, including `.subckt`
+    bodies) plus every identifier referenced inside `{...}` or `'...'` expressions.
+    """
+    names: set[str] = set()
+    lines = netlist_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        idx += 1
+        if line.lstrip().startswith("*"):
+            continue
+        match = _PARAM_LINE_RE.match(line)
+        if match:
+            body = match.group(2)
+            while idx < len(lines) and lines[idx].lstrip().startswith("+"):
+                body += " " + lines[idx].lstrip()[1:]
+                idx += 1
+            for name, signature, value in _parse_param_assignments(body) or []:
+                if not signature:
+                    names.add(name.lower())
+                names.update(tok.lower() for tok in _IDENT_RE.findall(value))
+            continue
+        for brace, quoted in _BRACE_EXPR_RE.findall(line):
+            names.update(tok.lower() for tok in _IDENT_RE.findall(brace or quoted))
+    return names
+
+
+def unknown_parameters(netlist_text: str, parameter_names: list[str] | set[str]) -> list[str]:
+    """Return the requested parameter names that the netlist neither defines nor references."""
+    known = known_parameter_names(netlist_text)
+    return [name for name in parameter_names if name.lower() not in known]
+
+
 def absolutize_include_paths(netlist_text: str, base_dir: str | Path) -> str:
     """Rewrite relative `.include` / `.inc` / `.lib file section` paths against `base_dir`.
 
@@ -221,7 +281,7 @@ def absolutize_include_paths(netlist_text: str, base_dir: str | Path) -> str:
     for line in netlist_text.splitlines():
         match = _INCLUDE_RE.match(line)
         if not match:
-            out_lines.append(line)
+            out_lines.append(_absolutize_file_params(line, base))
             continue
         prefix, raw_path, rest = match.groups()
         is_lib = prefix.strip().lower().startswith(".lib")

@@ -35,8 +35,17 @@ def build_inverter_dc_netlist(
     pmos_model: str = "pch",
     model_card: str | None = None,
     include_path: str | None = None,
+    dc_start: float | None = None,
+    dc_stop: float | None = None,
 ) -> str:
-    """Build a parameterized CMOS inverter DC voltage-transfer-curve (VTC) netlist."""
+    """Build a parameterized CMOS inverter DC voltage-transfer-curve (VTC) netlist.
+
+    Topology: PMOS (source/bulk at vdd) over NMOS (source/bulk at 0), gates at `in`,
+    drains at `out`, Cload from `out` to 0. Vin is swept from `dc_start` (default 0) to
+    `dc_stop` (default {vdd}, so supply sweeps cover the full VTC) in `dc_step` volts.
+    """
+    start = "0" if dc_start is None else format_spice_value(dc_start)
+    stop = "{vdd}" if dc_stop is None else format_spice_value(dc_stop)
     models = _resolve_model_section(model_card=model_card, include_path=include_path)
     return f"""\
 * SpiceAgent Built-in CMOS Inverter DC Testbench
@@ -51,7 +60,7 @@ Mp out in vdd vdd {pmos_model} w={{wp}} l={{l_p}}
 Mn out in 0 0 {nmos_model} w={{wn}} l={{l_n}}
 Cload out 0 {{cload}}
 
-.dc Vin 0 {{vdd}} {format_spice_value(dc_step)}
+.dc Vin {start} {stop} {format_spice_value(dc_step)}
 .save v(in) v(out)
 .end
 """

@@ -11,6 +11,8 @@ from typing import Any, BinaryIO, Callable
 
 from spiceagent import __version__
 from spiceagent.raw_parser import parse_raw_file
+from spiceagent.response import DEFAULT_MAX_RESPONSE_CHARS, fit_sweep_payload, json_size
+from spiceagent.safety import NetlistScan, scan_netlist
 from spiceagent.runner import check_ngspice, run_netlist
 from spiceagent.sweeps import (
     analyze_cmos_inverter,
@@ -59,6 +61,22 @@ _SAMPLE_AT_SCHEMA: dict[str, Any] = {
 _SAMPLE_VAR_SCHEMA: dict[str, Any] = {
     "type": "string",
     "description": "Scale variable to sample against (defaults to the plot's first variable).",
+}
+
+_OBJECTIVE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Custom best-point selection, overriding the analysis default: {metric, goal: max|min|target, "
+        "target?}. Example: {'metric': 'unity_gain_freq_hz', 'goal': 'max'} or "
+        "{'metric': 'v_m', 'goal': 'target', 'target': 0.9}. Required for a non-null best_point with "
+        "analysis 'ac' or 'raw_summary'."
+    ),
+    "properties": {
+        "metric": {"type": "string"},
+        "goal": {"type": "string", "enum": ["max", "min", "target"]},
+        "target": {"type": "number"},
+    },
+    "required": ["metric", "goal"],
 }
 
 _METRIC_CONFIG_SCHEMA: dict[str, Any] = {
@@ -113,9 +131,46 @@ _METRIC_CONFIG_SCHEMA: dict[str, Any] = {
             "description": "current_mirror: compliance = V_out where I_out deviates from its nominal value by this percentage.",
         },
         "polarity": {"type": "string", "enum": ["nmos", "pmos"], "default": "nmos", "description": "current_mirror polarity."},
+        "objective": _OBJECTIVE_SCHEMA,
     },
     "additionalProperties": True,
 }
+
+
+_DETAIL_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "enum": ["auto", "full", "compact"],
+    "default": "auto",
+    "description": (
+        "Response size. auto: full per-point data if it fits the response budget, otherwise compact "
+        "and, if still too big, an evenly spaced subset of points (points_truncated). compact: rounded "
+        "metrics, no raw paths. full: never compacted. The complete result is always written to "
+        "full_result_path."
+    ),
+}
+
+_FIELDS_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "items": {"type": "string"},
+    "description": "Only return these per-point metric fields, e.g. ['v_m', 'max_dc_gain'].",
+}
+
+_METRIC_DEFINITIONS = (
+    "Metric definitions: V_M is where Vout = Vin; V_IL / V_IH are the unity-gain (dVout/dVin = -1) "
+    "points; NM_L = V_IL - V_OL and NM_H = V_OH - V_IH, with V_OL / V_OH the output at V_IH / V_IL. "
+    "max_dc_gain is the peak |dVout/dVin|, refined with a fine sweep around V_M (max_dc_gain_resolved "
+    "tells whether the peak is resolved). AC: f_3db_hz is where |H| falls 3.0103 dB (1/sqrt(2)) below "
+    "the low-frequency gain; unity_gain_freq_hz is where |H| = 1; phase margin is 180 deg + phase at "
+    "unity gain, measured on -H for inverting stages (inverting=true), so a single-pole inverter "
+    "reports about 90 deg. Current mirror: compliance v_out_min (NMOS) / v_out_max (PMOS) is where "
+    "I_out deviates from the nominal value by compliance_tolerance_pct; the other bound is null."
+)
+
+_TESTBENCH_NOTE = (
+    "Built-in models nch / pch are Level-1 (VTO 0.45 / -0.45 V, KP 180u / 75u, lambda 0.05) unless model_card or include_path "
+    "is given. The generated netlist is written to testbench_netlist so it can be reused with "
+    "run_spice_netlist / run_parameter_sweep."
+)
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -137,7 +192,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "run_spice_netlist",
             "description": (
                 "Execute a SPICE netlist in headless batch mode (ngspice -b), returning "
-                "exit status, parsed logs/errors, and extracted .raw waveform plots."
+                "exit status, parsed errors/warnings, and extracted .raw waveform plots. "
+                "Ignored or unrecognized netlist lines are reported as errors (success=false). "
+                "Unknown names in 'parameters' are rejected. .include/.lib and file= references must "
+                "stay inside the allowed directories, and .control blocks are refused unless the server "
+                "runs with --allow-control. Large waveforms are decimated automatically to fit the "
+                "response budget (auto_downsampled)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -169,6 +229,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     },
                     "sample_at": _SAMPLE_AT_SCHEMA,
                     "sample_var": _SAMPLE_VAR_SCHEMA,
+                    "include_log": {
+                        "type": ["boolean", "string"],
+                        "default": "auto",
+                        "description": "Include the full ngspice log: 'auto' (only when the run failed), true, or false.",
+                    },
                     "timeout": {
                         "type": "number",
                         "default": 30.0,
@@ -204,8 +269,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": (
                 "Run a multi-point parameter sweep over transistor geometries (W, L), bias sources, "
                 "or circuit parameters and extract DC/AC/mirror metrics across all runs. Each point "
-                "reports its metrics and raw_path; best_point/best_point_criterion summarize the "
-                "optimum for inverter_dc, ac and current_mirror (null for raw_summary)."
+                "reports its metrics and raw_path. best_point/best_point_criterion summarize the "
+                "optimum: inverter_dc minimizes |V_M - target|, current_mirror maximizes compliance "
+                "headroom then minimizes ratio error; ac and raw_summary need metric_config.objective "
+                "(else null). Sweep names must exist in the netlist (as .param or {expr} references). "
+                "A metric_config mistake (unknown trace or parameter) aborts at the first point. "
+                + _METRIC_DEFINITIONS
             ),
             "inputSchema": {
                 "type": "object",
@@ -236,6 +305,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         ),
                     },
                     "metric_config": _METRIC_CONFIG_SCHEMA,
+                    "detail": _DETAIL_SCHEMA,
+                    "fields": _FIELDS_SCHEMA,
                     "timeout": {"type": "number", "default": 30.0},
                 },
             },
@@ -244,7 +315,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "analyze_cmos_inverter",
             "description": (
                 "Run built-in CMOS inverter DC VTC characterization (V_M, V_IL, V_IH, NM_L, NM_H, max DC gain) "
-                "and optional W/L sweep or small-signal AC (-3 dB bandwidth) extraction."
+                "and optional W/L sweep or small-signal AC (-3 dB bandwidth) extraction. Topology: Mp (out, in, "
+                "vdd, vdd) and Mn (out, in, 0, 0), Cload from out to 0, Vin swept 0..vdd in dc_step; the AC "
+                "testbench biases Vin at V_M. Returns dc_sweep (and ac_sweep) in the run_parameter_sweep format. "
+                + _TESTBENCH_NOTE + " " + _METRIC_DEFINITIONS
             ),
             "inputSchema": {
                 "type": "object",
@@ -258,13 +332,24 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "dc_step": {"type": "number", "default": 0.01},
                     "sweep": {
                         "type": "object",
-                        "description": "Optional parameter sweep over e.g. wp or wn to tune switching threshold V_M.",
+                        "description": (
+                            "Optional sweep grid in the run_parameter_sweep format: keys wn, wp, ln, lp, vdd, cload "
+                            "mapping to value lists or {start, stop, step|points, scale?}, e.g. "
+                            "{'wp': {'start': '1u', 'stop': '4u', 'points': 7}}. Unswept keys keep their arguments."
+                        ),
                     },
                     "target_v_m": {"type": "number", "description": "Target switching threshold (defaults to vdd/2)."},
+                    "refine_gain": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Re-run a fine Vin sweep around V_M so max_dc_gain is not limited by dc_step.",
+                    },
                     "include_ac": {"type": "boolean", "default": False},
                     "ac_stop_hz": {"type": "number", "default": 1e11},
-                    "model_card": {"type": "string"},
-                    "include_path": {"type": "string"},
+                    "model_card": {"type": "string", "description": "Inline .model cards named nch (NMOS) / pch (PMOS)."},
+                    "include_path": {"type": "string", "description": "Model file to .include (must be in an allowed directory)."},
+                    "detail": _DETAIL_SCHEMA,
+                    "fields": _FIELDS_SCHEMA,
                     "timeout": {"type": "number", "default": 30.0},
                 },
             },
@@ -273,7 +358,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "analyze_current_mirror",
             "description": (
                 "Run built-in NMOS or PMOS current mirror verification and W/L sweep, reporting "
-                "mirror ratio error, output compliance voltage V_out,min, and output resistance r_o."
+                "mirror ratio error, output compliance voltage, and output resistance r_o. Topology (NMOS): "
+                "Iref from vdd into diode-connected Mref; Mout drain through a 0 V ammeter Vmeas to Vout, which is "
+                "swept 0..vdd in dc_step. PMOS mirrors this to vdd. Compliance is v_out_min for NMOS and "
+                "v_out_max for PMOS (the other is null). " + _TESTBENCH_NOTE
             ),
             "inputSchema": {
                 "type": "object",
@@ -286,12 +374,26 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "vdd": {"type": "number", "default": 1.8},
                     "dc_step": {"type": "number", "default": 0.01},
                     "polarity": {"type": "string", "enum": ["nmos", "pmos"], "default": "nmos"},
-                    "sweep": {"type": "object", "description": "Optional W/L or bias sweep spec."},
-                    "expected_ratio": {"type": "number"},
-                    "nominal_vout": {"type": "number"},
+                    "sweep": {
+                        "type": "object",
+                        "description": (
+                            "Optional sweep grid in the run_parameter_sweep format: keys w_ref, l_ref, w_out, l_out, "
+                            "iref, vdd, e.g. {'w_out': ['2u', '4u', '8u']}."
+                        ),
+                    },
+                    "expected_ratio": {
+                        "type": "number",
+                        "description": "Expected I_out/I_ref (default (w_out/l_out)/(w_ref/l_ref) per point).",
+                    },
+                    "nominal_vout": {
+                        "type": "number",
+                        "description": "V_out where ratio and r_o are evaluated (default 75%/25% of vdd for NMOS/PMOS).",
+                    },
                     "compliance_tolerance_pct": {"type": "number", "default": 5.0},
-                    "model_card": {"type": "string"},
-                    "include_path": {"type": "string"},
+                    "model_card": {"type": "string", "description": "Inline .model cards named nch (NMOS) / pch (PMOS)."},
+                    "include_path": {"type": "string", "description": "Model file to .include (must be in an allowed directory)."},
+                    "detail": _DETAIL_SCHEMA,
+                    "fields": _FIELDS_SCHEMA,
                     "timeout": {"type": "number", "default": 30.0},
                 },
             },
@@ -333,6 +435,8 @@ class SpiceAgentServer:
         allow_outside_workspace: bool = False,
         allowed_paths: list[str | Path] | None = None,
         max_runs: int | None = DEFAULT_MAX_RUNS,
+        allow_control: bool = False,
+        max_response_chars: int = DEFAULT_MAX_RESPONSE_CHARS,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve() if workspace_dir else Path.cwd().resolve()
         self.ngspice_bin = ngspice_bin
@@ -341,6 +445,9 @@ class SpiceAgentServer:
         self.allowed_roots = [self.workspace_dir] + [
             Path(p).expanduser().resolve() for p in (allowed_paths or [])
         ]
+        # .control blocks can run shell commands; only trusted deployments should enable them.
+        self.allow_control = allow_control
+        self.max_response_chars = max(2_000, int(max_response_chars))
         # None or <= 0 disables pruning of old run directories.
         self.max_runs = max_runs if (max_runs is not None and max_runs > 0) else None
         self._tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -351,6 +458,38 @@ class SpiceAgentServer:
             "analyze_cmos_inverter": self._handle_analyze_cmos_inverter,
             "analyze_current_mirror": self._handle_analyze_current_mirror,
         }
+
+    def _is_path_allowed(self, path: Path) -> bool:
+        if self.allow_outside_workspace:
+            return True
+        resolved = path.resolve()
+        return any(resolved.is_relative_to(root) for root in self.allowed_roots)
+
+    def _netlist_check(self, netlist_text: str, base_dir: Path) -> NetlistScan:
+        """Apply the netlist safety policy (includes, file= refs, .control) before simulating."""
+        return scan_netlist(
+            netlist_text,
+            base_dir,
+            is_path_allowed=self._is_path_allowed,
+            allow_control=self.allow_control,
+        )
+
+    def _fit_simulation(self, build: Callable[[int | None], dict[str, Any]], max_points: int | None) -> dict[str, Any]:
+        """Serialize waveform payloads, decimating traces automatically if over budget."""
+        payload = build(max_points)
+        if json_size(payload) <= self.max_response_chars:
+            return payload
+        for candidate in (2000, 1000, 500, 200, 100, 50, 20, 10):
+            if max_points is not None and candidate >= max_points:
+                continue
+            payload = build(candidate)
+            if json_size(payload) <= self.max_response_chars:
+                break
+        payload["auto_downsampled"] = (
+            f"Traces were decimated to fit the {self.max_response_chars}-character response budget; "
+            "pass a smaller max_points, include_data=false with sample_at, or read raw_path with parse_raw_file."
+        )
+        return payload
 
     def _resolve_path(self, raw_path: str) -> Path:
         """Resolve a tool-supplied path against the workspace, enforcing confinement."""
@@ -419,6 +558,7 @@ class SpiceAgentServer:
         include_data = bool(args.get("include_data", True))
         max_points = args.get("max_points")
         timeout = float(args.get("timeout", 30.0))
+        include_log = args.get("include_log", "auto")
 
         if parameters is not None and not isinstance(parameters, dict):
             raise ToolExecutionError("'parameters' must be an object mapping names to values.")
@@ -437,14 +577,26 @@ class SpiceAgentServer:
             timeout=timeout,
             ngspice_bin=self.ngspice_bin,
             include_base_dir=base_dir,
+            netlist_check=self._netlist_check,
         )
-        payload = result.to_dict(include_data=include_data, max_points=max_points)
         sample_at = args.get("sample_at")
-        if sample_at is not None:
-            for plot, plot_payload in zip(result.plots, payload["plots"]):
-                if plot.n_points >= 2:
-                    plot_payload.update(sample_plot(plot, sample_at, args.get("sample_var")))
-        return payload
+        samples = (
+            [sample_plot(plot, sample_at, args.get("sample_var")) if plot.n_points >= 2 else None for plot in result.plots]
+            if sample_at is not None
+            else None
+        )
+        show_log = (not result.success) if include_log in (None, "auto") else bool(include_log)
+
+        def build(points: int | None) -> dict[str, Any]:
+            payload = result.to_dict(include_data=include_data, max_points=points)
+            if not show_log:
+                payload.pop("log", None)
+            for plot_payload, plot_samples in zip(payload["plots"], samples or []):
+                if plot_samples:
+                    plot_payload.update(plot_samples)
+            return payload
+
+        return self._fit_simulation(build, max_points)
 
     def _handle_parse_raw_file(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_path = args.get("raw_path")
@@ -456,11 +608,14 @@ class SpiceAgentServer:
         include_data = bool(args.get("include_data", True))
         max_points = args.get("max_points")
         plots = parse_raw_file(resolved)
-        return {
-            "raw_path": str(resolved),
-            "plot_count": len(plots),
-            "plots": [p.to_dict(include_data=include_data, max_points=max_points) for p in plots],
-        }
+        return self._fit_simulation(
+            lambda points: {
+                "raw_path": str(resolved),
+                "plot_count": len(plots),
+                "plots": [p.to_dict(include_data=include_data, max_points=points) for p in plots],
+            },
+            max_points,
+        )
 
     def _handle_run_parameter_sweep(self, args: dict[str, Any]) -> dict[str, Any]:
         parameters = args.get("parameters")
@@ -478,15 +633,28 @@ class SpiceAgentServer:
             timeout=float(args.get("timeout", 30.0)),
             ngspice_bin=self.ngspice_bin,
             include_base_dir=base_dir,
+            netlist_check=self._netlist_check,
         )
-        return sweep_result.to_dict()
+        return self._fit_sweep(sweep_result.to_dict(), run_dir, args)
+
+    def _fit_sweep(self, payload: dict[str, Any], run_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+        fields = args.get("fields")
+        if fields is not None and (not isinstance(fields, list) or not all(isinstance(f, str) for f in fields)):
+            raise ToolExecutionError("'fields' must be a list of metric names.")
+        return fit_sweep_payload(
+            payload,
+            result_path=run_dir / "result.json",
+            detail=str(args.get("detail", "auto")),
+            fields=fields,
+            budget=self.max_response_chars,
+        )
 
     def _handle_analyze_cmos_inverter(self, args: dict[str, Any]) -> dict[str, Any]:
         run_dir = self._new_run_dir("inv")
         include_path = args.get("include_path")
         if include_path:
             include_path = str(self._resolve_path(str(include_path)))
-        return analyze_cmos_inverter(
+        payload = analyze_cmos_inverter(
             wn=args.get("wn", "1u"),
             wp=args.get("wp", "2.4u"),
             ln=args.get("ln", "180n"),
@@ -503,14 +671,17 @@ class SpiceAgentServer:
             workdir=run_dir,
             timeout=float(args.get("timeout", 30.0)),
             ngspice_bin=self.ngspice_bin,
+            refine_gain=bool(args.get("refine_gain", True)),
+            netlist_check=self._netlist_check,
         )
+        return self._fit_sweep(payload, run_dir, args)
 
     def _handle_analyze_current_mirror(self, args: dict[str, Any]) -> dict[str, Any]:
         run_dir = self._new_run_dir("mirror")
         include_path = args.get("include_path")
         if include_path:
             include_path = str(self._resolve_path(str(include_path)))
-        return analyze_current_mirror(
+        payload = analyze_current_mirror(
             w_ref=args.get("w_ref", "2u"),
             l_ref=args.get("l_ref", "500n"),
             w_out=args.get("w_out", "2u"),
@@ -528,7 +699,9 @@ class SpiceAgentServer:
             workdir=run_dir,
             timeout=float(args.get("timeout", 30.0)),
             ngspice_bin=self.ngspice_bin,
+            netlist_check=self._netlist_check,
         )
+        return self._fit_sweep(payload, run_dir, args)
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Invoke a named SpiceAgent MCP tool and format its MCP CallToolResult."""

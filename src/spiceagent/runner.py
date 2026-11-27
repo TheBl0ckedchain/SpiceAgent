@@ -9,10 +9,16 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from spiceagent.models import RawPlot, SimulationResult
-from spiceagent.netlist import absolutize_include_paths, inject_parameters
+from spiceagent.netlist import (
+    absolutize_include_paths,
+    inject_parameters,
+    known_parameter_names,
+    unknown_parameters,
+)
+from spiceagent.safety import NetlistScan
 from spiceagent.raw_parser import RawParseError, parse_raw_file
 
 _ERROR_PATTERNS = (
@@ -24,6 +30,12 @@ _ERROR_PATTERNS = (
     re.compile(r"\bdoAnalyses:.*\baborted\b", re.IGNORECASE),
     re.compile(r"\bsimulation\(s\) aborted\b", re.IGNORECASE),
     re.compile(r"\bcan't find init file\b", re.IGNORECASE),
+)
+
+# Warnings that mean the simulated circuit differs from the submitted one.
+_PROMOTED_WARNING_PATTERNS = (
+    re.compile(r"\bis not a valid .* (?:instance )?line, ignored\b", re.IGNORECASE),
+    re.compile(r"\bunknown (?:subckt|model|device)\b", re.IGNORECASE),
 )
 
 _WARNING_PATTERNS = (
@@ -93,25 +105,64 @@ def check_ngspice(ngspice_bin: str | None = None, timeout: float = 5.0) -> dict[
 
 
 def parse_spice_log(log_text: str) -> tuple[list[str], list[str]]:
-    """Extract structured error and warning lines from ngspice output logs."""
+    """Extract structured error and warning lines from ngspice output logs.
+
+    * An error line ending in ':' (e.g. "Error on line 4 or its substitute:") is joined with
+      its indented detail lines, which carry the offending netlist line and the actual cause.
+    * Lines starting with "Warning" are warnings, unless they indicate that part of the
+      circuit was dropped (e.g. "... is not a valid resistor instance line, ignored!").
+    """
     errors: list[str] = []
     warnings: list[str] = []
     seen_err: set[str] = set()
     seen_warn: set[str] = set()
 
-    for raw_line in log_text.splitlines():
-        line = raw_line.strip()
+    raw_lines = log_text.splitlines()
+    idx = 0
+    while idx < len(raw_lines):
+        line = raw_lines[idx].strip()
+        idx += 1
         if not line:
             continue
-        if any(pat.search(line) for pat in _ERROR_PATTERNS):
-            if line not in seen_err:
-                errors.append(line)
-                seen_err.add(line)
-        elif any(pat.search(line) for pat in _WARNING_PATTERNS):
-            if line not in seen_warn:
-                warnings.append(line)
-                seen_warn.add(line)
+        is_warning = line.lower().startswith("warning")
+        if is_warning and any(pat.search(line) for pat in _PROMOTED_WARNING_PATTERNS):
+            entry, target, seen = line, errors, seen_err
+        elif not is_warning and any(pat.search(line) for pat in _ERROR_PATTERNS):
+            entry, target, seen = line, errors, seen_err
+            if line.endswith(":"):
+                details: list[str] = []
+                while idx < len(raw_lines) and len(details) < 4:
+                    nxt = raw_lines[idx]
+                    if not nxt.strip() or not nxt[:1].isspace():
+                        break
+                    details.append(nxt.strip())
+                    idx += 1
+                if details:
+                    entry = f"{line} {' | '.join(details)}"
+        elif is_warning or any(pat.search(line) for pat in _WARNING_PATTERNS):
+            entry, target, seen = line, warnings, seen_warn
+        else:
+            continue
+        if entry not in seen:
+            target.append(entry)
+            seen.add(entry)
     return errors, warnings
+
+
+class UnknownParameterError(ValueError):
+    """Raised when overridden/swept parameter names do not exist in the netlist."""
+
+
+def check_parameter_names(netlist_text: str, names: list[str] | set[str]) -> None:
+    """Raise UnknownParameterError if any name is neither defined nor referenced by the netlist."""
+    unknown = unknown_parameters(netlist_text, list(names))
+    if unknown:
+        known = sorted(known_parameter_names(netlist_text))
+        raise UnknownParameterError(
+            f"Unknown parameter(s) {', '.join(repr(n) for n in unknown)}: not defined by a .param statement "
+            f"or referenced in a {{...}} expression of the netlist or its includes, so overriding them would "
+            f"have no effect. Known parameters: {', '.join(known) or 'none'}."
+        )
 
 
 def run_netlist(
@@ -124,6 +175,8 @@ def run_netlist(
     ngspice_bin: str | None = None,
     keep_files: bool = True,
     include_base_dir: str | Path | None = None,
+    netlist_check: Callable[[str, Path], NetlistScan] | None = None,
+    strict_parameters: bool = True,
 ) -> SimulationResult:
     """Write a netlist to disk (with optional parameter overrides) and run ngspice -b.
 
@@ -133,6 +186,10 @@ def run_netlist(
     """
     if include_base_dir is not None:
         netlist_text = absolutize_include_paths(netlist_text, include_base_dir)
+    scan_base = Path(include_base_dir) if include_base_dir is not None else Path(workdir or Path.cwd())
+    scan = netlist_check(netlist_text, scan_base) if netlist_check is not None else None
+    if parameters and strict_parameters:
+        check_parameter_names(scan.combined_text if scan else netlist_text, list(parameters))
     if parameters:
         netlist_text = inject_parameters(netlist_text, parameters)
 
@@ -240,7 +297,9 @@ def run_netlist_file(
         try:
             plots = parse_raw_file(out_raw)
         except RawParseError as exc:
-            errors.append(f"Failed to parse .raw output ({out_raw}): {exc}")
+            message = f"Failed to parse .raw output ({out_raw}): {exc}"
+            # A partial .raw after a failed run is a symptom, not the cause.
+            (warnings if (errors or timed_out or returncode != 0) else errors).append(message)
 
     success = (not timed_out) and (returncode == 0) and (len(errors) == 0)
     return SimulationResult(
