@@ -9,7 +9,7 @@ from pathlib import Path
 
 from spiceagent.raw_parser import parse_raw_file
 from spiceagent.runner import check_ngspice, run_netlist, run_netlist_file
-from spiceagent.server import SpiceAgentServer
+from spiceagent.server import DEFAULT_MAX_RUNS, SpiceAgentServer
 
 
 def _parse_param_overrides(items: list[str]) -> dict[str, str]:
@@ -20,6 +20,34 @@ def _parse_param_overrides(items: list[str]) -> dict[str, str]:
         key, val = item.split("=", 1)
         params[key.strip()] = val.strip()
     return params
+
+
+def _add_serve_options(parser: argparse.ArgumentParser, *, dest_prefix: str) -> None:
+    parser.add_argument(
+        "--allow-outside-workspace",
+        action="store_true",
+        default=None,
+        dest=f"{dest_prefix}allow_outside",
+        help="Allow tool paths (netlists, .raw files, model includes) outside the workspace.",
+    )
+    parser.add_argument(
+        "--allow-path",
+        action="append",
+        default=None,
+        metavar="DIR",
+        dest=f"{dest_prefix}allow_paths",
+        help="Extra directory tree tool paths may point into (repeatable), e.g. --allow-path /tmp.",
+    )
+    parser.add_argument(
+        "--max-runs",
+        type=int,
+        default=None,
+        dest=f"{dest_prefix}max_runs",
+        help=(
+            f"Keep at most N run directories under .spiceagent_runs (default {DEFAULT_MAX_RUNS}; "
+            "0 disables pruning)."
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,11 +66,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to ngspice binary (defaults to SPICEAGENT_NGSPICE_BIN or PATH).",
     )
 
+    _add_serve_options(parser, dest_prefix="")
+
     sub = parser.add_subparsers(dest="command")
 
     serve_cmd = sub.add_parser("serve", help="Start the MCP stdio JSON-RPC server (default).")
     serve_cmd.add_argument("--workspace", default=None, dest="sub_workspace")
     serve_cmd.add_argument("--ngspice", default=None, dest="sub_ngspice")
+    _add_serve_options(serve_cmd, dest_prefix="sub_")
 
     check_cmd = sub.add_parser("check", help="Check ngspice availability and version.")
     check_cmd.add_argument("--ngspice", default=None, dest="sub_ngspice")
@@ -73,7 +104,17 @@ def main(argv: list[str] | None = None) -> int:
     ngspice_bin = getattr(args, "sub_ngspice", None) or args.ngspice
 
     if args.command in (None, "serve"):
-        server = SpiceAgentServer(workspace_dir=workspace, ngspice_bin=ngspice_bin)
+        allow_outside = bool(getattr(args, "sub_allow_outside", None) or args.allow_outside)
+        max_runs = getattr(args, "sub_max_runs", None)
+        if max_runs is None:
+            max_runs = args.max_runs
+        server = SpiceAgentServer(
+            workspace_dir=workspace,
+            ngspice_bin=ngspice_bin,
+            allow_outside_workspace=allow_outside,
+            allowed_paths=(getattr(args, "sub_allow_paths", None) or []) + (args.allow_paths or []),
+            max_runs=DEFAULT_MAX_RUNS if max_runs is None else max_runs,
+        )
         server.serve_stdio()
         return 0
 
@@ -84,14 +125,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run":
         if args.param:
-            text = Path(args.netlist).read_text(encoding="utf-8")
+            source = Path(args.netlist).resolve()
+            text = source.read_text(encoding="utf-8")
             overrides = _parse_param_overrides(args.param)
             res = run_netlist(
                 text,
                 parameters=overrides,
                 workdir=workspace,
+                # Never overwrite the source netlist when --workspace is its own folder.
+                filename=f"{source.stem}.spiceagent{source.suffix or '.cir'}",
                 timeout=args.timeout,
                 ngspice_bin=ngspice_bin,
+                include_base_dir=source.parent,
             )
         else:
             res = run_netlist_file(

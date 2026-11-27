@@ -153,7 +153,11 @@ def extract_ac_metrics(
     freqs = [float(p[0]) for p in paired]
     mags = [abs(p[1]) for p in paired]
     gains_db = [20.0 * math.log10(max(m, 1e-30)) for m in mags]
-    phases_deg = [math.degrees(math.atan2(p[1].imag, p[1].real)) for p in paired]
+    # An inverting stage starts near +/-180 deg. Phase margin is defined for the
+    # negative-feedback loop, so measure the phase of -H(f) for inverting responses.
+    inverting = paired[0][1].real < 0.0
+    sign = -1.0 if inverting else 1.0
+    phases_deg = [math.degrees(math.atan2(sign * p[1].imag, sign * p[1].real)) for p in paired]
 
     # Unwrap phase so crossing interpolation is continuous
     unwrapped_phase = [phases_deg[0]]
@@ -200,6 +204,7 @@ def extract_ac_metrics(
         f_3db_hz=f_3db_hz,
         unity_gain_freq_hz=unity_gain_freq_hz,
         phase_margin_deg=phase_margin_deg,
+        inverting=inverting,
     )
 
 
@@ -287,4 +292,15 @@ def extract_mirror_metrics(
         compliance_tolerance_pct=float(compliance_tolerance_pct),
         output_resistance_ohm=ro_ohm,
         v_out_max_compliance=v_out_max,
+        v_out_nominal=v_nom,
     )
+
+
+def sample_trace(xs: Sequence[float], ys: Sequence[float], at: float) -> float | None:
+    """Linearly interpolate y at x = `at`; None when `at` lies outside the swept range."""
+    sx, sy = _sort_paired(xs, ys)
+    span = abs(sx[-1] - sx[0])
+    tol = span * 1e-9
+    if at < sx[0] - tol or at > sx[-1] + tol:
+        return None
+    return _interpolate_y_at_x(sx, sy, at)

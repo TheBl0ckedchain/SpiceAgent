@@ -18,6 +18,24 @@ def _serialize_value(value: Any) -> Any:
     return value
 
 
+def downsample_indices(n_points: int, max_points: int | None) -> list[int] | None:
+    """Evenly spaced sample indices spanning the full trace (first and last kept).
+
+    Returns None when no downsampling is needed.
+    """
+    if max_points is None:
+        return None
+    max_points = int(max_points)
+    if max_points >= n_points:
+        return None
+    if max_points <= 0:
+        return []
+    if max_points == 1:
+        return [0]
+    step = (n_points - 1) / (max_points - 1)
+    return sorted({int(round(i * step)) for i in range(max_points)})
+
+
 @dataclass
 class RawVariable:
     """Metadata for one trace variable in an ngspice .raw plot."""
@@ -56,10 +74,11 @@ class RawPlot:
 
     def to_dict(self, include_data: bool = True, max_points: int | None = None) -> dict[str, Any]:
         serialized_data: dict[str, Any] = {}
+        indices = downsample_indices(self.n_points, max_points)
         if include_data:
             for name, values in self.data.items():
-                slice_vals = values[:max_points] if max_points is not None else values
-                serialized_data[name] = _serialize_value(slice_vals)
+                picked = values if indices is None else [values[i] for i in indices if i < len(values)]
+                serialized_data[name] = _serialize_value(picked)
         return {
             "title": self.title,
             "date": self.date,
@@ -68,6 +87,8 @@ class RawPlot:
             "is_complex": self.is_complex,
             "n_points": self.n_points,
             "variables": [asdict(v) for v in self.variables],
+            "returned_points": (self.n_points if indices is None else len(indices)) if include_data else 0,
+            "downsampled": include_data and indices is not None,
             "data": serialized_data if include_data else None,
         }
 
@@ -133,6 +154,7 @@ class AcMetrics:
     f_3db_hz: float | None
     unity_gain_freq_hz: float | None
     phase_margin_deg: float | None
+    inverting: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -151,6 +173,7 @@ class CurrentMirrorMetrics:
     compliance_tolerance_pct: float
     output_resistance_ohm: float | None
     v_out_max_compliance: float | None = None
+    v_out_nominal: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -187,12 +210,14 @@ class SweepResult:
     failed_points: int
     points: list[SweepPoint] = field(default_factory=list)
     best_point: SweepPoint | None = None
+    best_point_criterion: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "total_points": self.total_points,
             "succeeded_points": self.succeeded_points,
             "failed_points": self.failed_points,
+            "best_point_criterion": self.best_point_criterion,
             "best_point": self.best_point.to_dict() if self.best_point else None,
             "points": [p.to_dict() for p in self.points],
         }

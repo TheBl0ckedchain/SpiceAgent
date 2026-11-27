@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 _SPICE_SUFFIXES: dict[str, float] = {
@@ -25,9 +26,11 @@ _VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A plain numeric literal with optional SPICE scale suffix / unit letters (e.g. 2u, 10kohm).
+_LITERAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[A-Za-z]*$")
 _PARAM_LINE_RE = re.compile(r"^(\s*\.param\b)(.*)$", re.IGNORECASE)
-_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)")
-
+_PARAM_NAME_RE = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?\s*=\s*")
+_INCLUDE_RE = re.compile(r"^(\s*\.(?:include|inc|lib)\b\s+)(\"[^\"]*\"|'[^']*'|\S+)(.*)$", re.IGNORECASE)
 
 def parse_spice_value(value: float | int | str) -> float:
     """Convert a numeric literal or SPICE engineering string (e.g. '1.8u', '10k') to float."""
@@ -55,8 +58,58 @@ def format_spice_value(value: float | int | str) -> str:
     return f"{float(value):.8g}"
 
 
+def _read_param_value(body: str, pos: int) -> int | None:
+    """Return the end index of the `.param` value starting at `pos` (braces/quotes aware)."""
+    if pos >= len(body):
+        return None
+    opener = body[pos]
+    if opener in "{'\"":
+        closer = {"{": "}", "'": "'", '"': '"'}[opener]
+        depth = 0
+        for idx in range(pos, len(body)):
+            ch = body[idx]
+            if opener == "{" and ch == "{":
+                depth += 1
+            elif ch == closer and (opener != "{" or depth == 1):
+                if idx == pos:
+                    continue
+                return idx + 1
+            elif opener == "{" and ch == "}":
+                depth -= 1
+        return None
+    end = pos
+    while end < len(body) and not body[end].isspace():
+        end += 1
+    return end
+
+
+def _parse_param_assignments(body: str) -> list[tuple[str, str, str]] | None:
+    """Split a `.param` body into (name, signature, value) triples, or None if unparseable."""
+    assigns: list[tuple[str, str, str]] = []
+    pos = 0
+    while True:
+        while pos < len(body) and (body[pos].isspace() or body[pos] == ","):
+            pos += 1
+        if pos >= len(body):
+            return assigns
+        if body[pos] in ";$":  # trailing inline comment
+            return assigns
+        match = _PARAM_NAME_RE.match(body, pos)
+        if not match:
+            return None
+        end = _read_param_value(body, match.end())
+        if end is None:
+            return None
+        assigns.append((match.group(1), match.group(2) or "", body[match.end() : end]))
+        pos = end
+
+
 def inject_parameters(netlist_text: str, parameters: dict[str, float | int | str]) -> str:
-    """Inject or override `.param key=value` definitions inside a SPICE netlist."""
+    """Inject or override `.param key=value` definitions inside a SPICE netlist.
+
+    Handles spaces around `=`, brace/quote expressions containing spaces, and `+`
+    continuation lines. A rewritten `.param` statement is emitted on a single line.
+    """
     if not parameters:
         return netlist_text
 
@@ -67,24 +120,42 @@ def inject_parameters(netlist_text: str, parameters: dict[str, float | int | str
 
     lines = netlist_text.splitlines()
     out_lines: list[str] = []
-
-    for line in lines:
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
         param_match = _PARAM_LINE_RE.match(line)
-        if param_match:
-            prefix, body = param_match.group(1), param_match.group(2)
-
-            def _replace_assign(m: re.Match[str]) -> str:
-                name = m.group(1)
-                lowered = name.lower()
-                if lowered in normalized:
-                    remaining.pop(lowered, None)
-                    return f"{name}={normalized[lowered][1]}"
-                return m.group(0)
-
-            updated_body = _ASSIGN_RE.sub(_replace_assign, body)
-            out_lines.append(f"{prefix}{updated_body}")
-        else:
+        if not param_match:
             out_lines.append(line)
+            idx += 1
+            continue
+
+        # Gather `+` continuation lines into one logical statement.
+        stmt_lines = [line]
+        body = param_match.group(2)
+        idx += 1
+        while idx < len(lines) and lines[idx].lstrip().startswith("+"):
+            stmt_lines.append(lines[idx])
+            body += " " + lines[idx].lstrip()[1:]
+            idx += 1
+
+        assigns = _parse_param_assignments(body)
+        if assigns is None:
+            out_lines.extend(stmt_lines)
+            continue
+
+        changed = False
+        rebuilt: list[str] = []
+        for name, signature, value in assigns:
+            lowered = name.lower()
+            if not signature and lowered in normalized:
+                remaining.pop(lowered, None)
+                value = normalized[lowered][1]
+                changed = True
+            rebuilt.append(f"{name}{signature}={value}")
+        if changed:
+            out_lines.append(f"{param_match.group(1)} {' '.join(rebuilt)}")
+        else:
+            out_lines.extend(stmt_lines)
 
     if remaining:
         new_assigns = " ".join(f"{orig_name}={val_str}" for orig_name, val_str in remaining.values())
@@ -92,14 +163,78 @@ def inject_parameters(netlist_text: str, parameters: dict[str, float | int | str
 
         # Insert before `.end` if present, otherwise append at the end.
         inserted = False
-        for idx in range(len(out_lines) - 1, -1, -1):
-            if out_lines[idx].strip().lower() == ".end":
-                out_lines.insert(idx, param_stmt)
+        for pos in range(len(out_lines) - 1, -1, -1):
+            if out_lines[pos].strip().lower() == ".end":
+                out_lines.insert(pos, param_stmt)
                 inserted = True
                 break
         if not inserted:
             out_lines.append(param_stmt)
 
+    trailing_nl = "\n" if netlist_text.endswith("\n") else ""
+    return "\n".join(out_lines) + trailing_nl
+
+
+def extract_param_values(netlist_text: str) -> dict[str, float]:
+    """Return top-level `.param` definitions that are plain numeric literals (lower-cased keys).
+
+    Expressions (`{...}`), function definitions, and `.subckt`-local params are skipped.
+    """
+    values: dict[str, float] = {}
+    lines = netlist_text.splitlines()
+    depth = 0
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        lowered = line.strip().lower()
+        idx += 1
+        if lowered.startswith(".subckt"):
+            depth += 1
+            continue
+        if lowered.startswith(".ends"):
+            depth = max(0, depth - 1)
+            continue
+        match = _PARAM_LINE_RE.match(line)
+        if not match or depth:
+            continue
+        body = match.group(2)
+        while idx < len(lines) and lines[idx].lstrip().startswith("+"):
+            body += " " + lines[idx].lstrip()[1:]
+            idx += 1
+        for name, signature, value in _parse_param_assignments(body) or []:
+            if signature:
+                continue
+            if _LITERAL_RE.match(value):
+                values[name.lower()] = parse_spice_value(value)
+    return values
+
+
+def absolutize_include_paths(netlist_text: str, base_dir: str | Path) -> str:
+    """Rewrite relative `.include` / `.inc` / `.lib file section` paths against `base_dir`.
+
+    Needed whenever a netlist is copied into a different run directory, so that
+    relative model/library references keep resolving to the original location.
+    `.lib <section>` headers (single argument, as used inside library files) are left alone.
+    """
+    base = Path(base_dir)
+    out_lines: list[str] = []
+    for line in netlist_text.splitlines():
+        match = _INCLUDE_RE.match(line)
+        if not match:
+            out_lines.append(line)
+            continue
+        prefix, raw_path, rest = match.groups()
+        is_lib = prefix.strip().lower().startswith(".lib")
+        if is_lib and not rest.strip():
+            out_lines.append(line)
+            continue
+        path_text = raw_path[1:-1] if raw_path[:1] in "\"'" and len(raw_path) >= 2 else raw_path
+        candidate = Path(path_text).expanduser()
+        if candidate.is_absolute():
+            out_lines.append(line)
+            continue
+        resolved = (base / candidate).resolve()
+        out_lines.append(f'{prefix}"{resolved}"{rest}')
     trailing_nl = "\n" if netlist_text.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
 

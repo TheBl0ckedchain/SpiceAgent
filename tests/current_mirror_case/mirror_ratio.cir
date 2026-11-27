@@ -1,0 +1,19 @@
+* NMOS current mirror - ratio sweep N = W2/W1
+.param n=1 w1=2u l=0.5u iref=20u vdd=1.8 vo=0.9
+
+* Same generic Level-1 model the spiceagent built-ins use
+.model nch nmos level=1 vto=0.45 kp=180u gamma=0.4 phi=0.7 lambda=0.05
+
+Vdd   vdd  0 {vdd}
+Iref  vdd  nref_m {iref}
+Vm1   nref_m nref 0          ; ammeter, reference branch
+M1    nref nref 0 0 nch w={w1}   l={l}
+
+Vout  out  0 {vo}
+Vm2   out  out_m 0           ; ammeter, output branch
+M2    out_m nref 0 0 nch w={n*w1} l={l}
+
+* sweep output voltage to also see compliance; nominal point is Vout = 0.9 V
+.dc Vout 0 1.8 0.05
+.save v(nref) i(Vm1) i(Vm2)
+.end

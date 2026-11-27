@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from spiceagent.models import RawPlot, SimulationResult
-from spiceagent.netlist import inject_parameters
+from spiceagent.netlist import absolutize_include_paths, inject_parameters
 from spiceagent.raw_parser import RawParseError, parse_raw_file
 
 _ERROR_PATTERNS = (
@@ -123,8 +123,16 @@ def run_netlist(
     timeout: float = 30.0,
     ngspice_bin: str | None = None,
     keep_files: bool = True,
+    include_base_dir: str | Path | None = None,
 ) -> SimulationResult:
-    """Write a netlist to disk (with optional parameter overrides) and run ngspice -b."""
+    """Write a netlist to disk (with optional parameter overrides) and run ngspice -b.
+
+    `include_base_dir` is the directory relative `.include` / `.lib` paths should be
+    resolved against (typically the original netlist's folder or the workspace),
+    since the netlist itself is written into a separate run directory.
+    """
+    if include_base_dir is not None:
+        netlist_text = absolutize_include_paths(netlist_text, include_base_dir)
     if parameters:
         netlist_text = inject_parameters(netlist_text, parameters)
 

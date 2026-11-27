@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -10,11 +11,12 @@ from typing import Any, BinaryIO, Callable
 
 from spiceagent import __version__
 from spiceagent.raw_parser import parse_raw_file
-from spiceagent.runner import check_ngspice, run_netlist, run_netlist_file
+from spiceagent.runner import check_ngspice, run_netlist
 from spiceagent.sweeps import (
     analyze_cmos_inverter,
     analyze_current_mirror,
     run_parameter_sweep,
+    sample_plot,
 )
 from spiceagent.testbenches import (
     build_current_mirror_netlist,
@@ -23,10 +25,97 @@ from spiceagent.testbenches import (
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+# Newest first; the first entry is offered when the client asks for an unknown version.
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+RUNS_DIRNAME = ".spiceagent_runs"
+DEFAULT_MAX_RUNS = 100
+
+
+class JsonRpcError(Exception):
+    """Protocol-level JSON-RPC error (reported in the response's `error` member)."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
 class ToolExecutionError(Exception):
     """Raised when a tool call fails with invalid parameters or missing inputs."""
+
+
+_SAMPLE_AT_SCHEMA: dict[str, Any] = {
+    "description": (
+        "Value(s) of the plot's scale variable (DC sweep voltage, time, or frequency) at which every "
+        "trace is linearly interpolated, e.g. 0.9 or [0.5, 0.9, 1.35] or '1meg'. Out-of-range points "
+        "return null. Complex (AC) traces return {mag, db, phase_deg}."
+    ),
+    "anyOf": [
+        {"type": ["number", "string"]},
+        {"type": "array", "items": {"type": ["number", "string"]}},
+    ],
+}
+
+_SAMPLE_VAR_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "description": "Scale variable to sample against (defaults to the plot's first variable).",
+}
+
+_METRIC_CONFIG_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Options for the chosen analysis. Values for vdd / iref and W/L are looked up with precedence: "
+        "swept or base parameters > metric_config > numeric .param defaults in the netlist. "
+        "Trace names are matched case-insensitively, e.g. 'v(out)', 'i(vm2)'."
+    ),
+    "properties": {
+        "sample_at": _SAMPLE_AT_SCHEMA,
+        "sample_var": _SAMPLE_VAR_SCHEMA,
+        "vin_var": {
+            "type": "string",
+            "description": "inverter_dc: input trace (default v(in) / v-sweep). ac: optional input trace; gain = vout/vin.",
+        },
+        "vout_var": {
+            "type": "string",
+            "description": "Output trace. inverter_dc/ac default v(out); current_mirror: the swept output voltage (default v(out) / v-sweep).",
+        },
+        "freq_var": {"type": "string", "description": "ac: frequency trace (default 'frequency')."},
+        "vdd": {"type": "number", "description": "inverter_dc: supply used for V_M target (vdd/2) when no 'vdd' parameter exists."},
+        "target_v_m": {"type": "number", "description": "inverter_dc: switching-threshold target; best point minimizes |V_M - target| (default vdd/2)."},
+        "iout_var": {
+            "type": "string",
+            "description": "current_mirror: output-branch current trace, e.g. 'i(vm2)' (default i(vmeas)). Sign is normalized to positive.",
+        },
+        "iref_var": {
+            "type": "string",
+            "description": "current_mirror: measure I_ref from this trace (e.g. 'i(vm1)') at the nominal V_out instead of using a parameter.",
+        },
+        "i_ref": {"type": ["number", "string"], "description": "current_mirror: reference current if no 'iref'/'i_ref' parameter exists (default 20u)."},
+        "expected_ratio": {"type": "number", "description": "current_mirror: fixed expected I_out/I_ref for every point."},
+        "expected_ratio_param": {
+            "type": "string",
+            "description": (
+                "current_mirror: name of a (swept) parameter holding the expected ratio per point, e.g. 'n'. "
+                "Without this or expected_ratio, the ratio is (w_out/l_out)/(w_ref/l_ref) when those params exist, else 1.0 "
+                "(flagged with a warning)."
+            ),
+        },
+        "nominal_vout": {
+            "type": "number",
+            "description": (
+                "current_mirror: V_out at which current, ratio and r_o are evaluated. Default: 75% of the "
+                "swept V_out range for NMOS, 25% for PMOS (reported back as v_out_nominal)."
+            ),
+        },
+        "compliance_tolerance_pct": {
+            "type": "number",
+            "default": 5.0,
+            "description": "current_mirror: compliance = V_out where I_out deviates from its nominal value by this percentage.",
+        },
+        "polarity": {"type": "string", "enum": ["nmos", "pmos"], "default": "nmos", "description": "current_mirror polarity."},
+    },
+    "additionalProperties": True,
+}
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -73,8 +162,13 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     },
                     "max_points": {
                         "type": "integer",
-                        "description": "Optional cap on number of waveform samples returned per trace.",
+                        "description": (
+                            "Optional cap on waveform samples returned per trace; samples are "
+                            "evenly decimated across the full trace (first and last kept)."
+                        ),
                     },
+                    "sample_at": _SAMPLE_AT_SCHEMA,
+                    "sample_var": _SAMPLE_VAR_SCHEMA,
                     "timeout": {
                         "type": "number",
                         "default": 30.0,
@@ -100,6 +194,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     },
                     "max_points": {
                         "type": "integer",
+                        "description": "Optional cap on samples per trace (evenly decimated across the trace).",
                     },
                 },
             },
@@ -108,7 +203,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "run_parameter_sweep",
             "description": (
                 "Run a multi-point parameter sweep over transistor geometries (W, L), bias sources, "
-                "or circuit parameters and extract DC/AC/mirror metrics across all runs."
+                "or circuit parameters and extract DC/AC/mirror metrics across all runs. Each point "
+                "reports its metrics and raw_path; best_point/best_point_criterion summarize the "
+                "optimum for inverter_dc, ac and current_mirror (null for raw_summary)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -131,11 +228,14 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "type": "string",
                         "enum": ["raw_summary", "inverter_dc", "ac", "current_mirror"],
                         "default": "raw_summary",
+                        "description": (
+                            "Per-point metric extraction. raw_summary: min/max/first/last per trace "
+                            "(plus values at sample_at). inverter_dc: V_M, V_IL, V_IH, NM_L, NM_H, max gain. "
+                            "ac: DC gain, peak gain, f_-3dB, unity-gain freq, phase margin. current_mirror: "
+                            "ratio error, V_out,min / V_out,max compliance, r_o at the nominal V_out."
+                        ),
                     },
-                    "metric_config": {
-                        "type": "object",
-                        "description": "Optional variable-name or metric target settings (e.g. target_v_m, i_ref).",
-                    },
+                    "metric_config": _METRIC_CONFIG_SCHEMA,
                     "timeout": {"type": "number", "default": 30.0},
                 },
             },
@@ -229,9 +329,20 @@ class SpiceAgentServer:
         self,
         workspace_dir: str | Path | None = None,
         ngspice_bin: str | None = None,
+        *,
+        allow_outside_workspace: bool = False,
+        allowed_paths: list[str | Path] | None = None,
+        max_runs: int | None = DEFAULT_MAX_RUNS,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve() if workspace_dir else Path.cwd().resolve()
         self.ngspice_bin = ngspice_bin
+        self.allow_outside_workspace = allow_outside_workspace
+        # Extra directory trees (besides the workspace) that tool paths may point into.
+        self.allowed_roots = [self.workspace_dir] + [
+            Path(p).expanduser().resolve() for p in (allowed_paths or [])
+        ]
+        # None or <= 0 disables pruning of old run directories.
+        self.max_runs = max_runs if (max_runs is not None and max_runs > 0) else None
         self._tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "check_ngspice": self._handle_check_ngspice,
             "run_spice_netlist": self._handle_run_spice_netlist,
@@ -242,26 +353,62 @@ class SpiceAgentServer:
         }
 
     def _resolve_path(self, raw_path: str) -> Path:
-        candidate = Path(raw_path)
-        return candidate if candidate.is_absolute() else (self.workspace_dir / candidate).resolve()
+        """Resolve a tool-supplied path against the workspace, enforcing confinement."""
+        candidate = Path(str(raw_path)).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.workspace_dir / candidate
+        resolved = candidate.resolve()
+        if not self.allow_outside_workspace and not any(
+            resolved.is_relative_to(root) for root in self.allowed_roots
+        ):
+            roots = ", ".join(str(r) for r in self.allowed_roots)
+            raise ToolExecutionError(
+                f"Path {raw_path!r} resolves outside the allowed directories ({roots}). "
+                "Pass the netlist inline, or start the server with --allow-path DIR "
+                "(or --allow-outside-workspace)."
+            )
+        return resolved
+
+    @property
+    def runs_dir(self) -> Path:
+        return self.workspace_dir / RUNS_DIRNAME
 
     def _new_run_dir(self, prefix: str) -> Path:
-        run_root = self.workspace_dir / ".spiceagent_runs" / f"{prefix}_{uuid.uuid4().hex[:8]}"
+        run_root = self.runs_dir / f"{prefix}_{uuid.uuid4().hex[:8]}"
         run_root.mkdir(parents=True, exist_ok=True)
+        self._prune_runs(keep=run_root)
         return run_root
 
-    def _load_netlist_text(self, args: dict[str, Any]) -> str:
+    def _prune_runs(self, keep: Path | None = None) -> None:
+        """Delete the oldest run directories beyond `max_runs` (newest are kept)."""
+        if self.max_runs is None or not self.runs_dir.is_dir():
+            return
+        try:
+            run_dirs = sorted(
+                (d for d in self.runs_dir.iterdir() if d.is_dir()),
+                key=lambda d: d.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return
+        for stale in run_dirs[self.max_runs :]:
+            if keep is not None and stale == keep:
+                continue
+            shutil.rmtree(stale, ignore_errors=True)
+
+    def _load_netlist_text(self, args: dict[str, Any]) -> tuple[str, Path]:
+        """Return (netlist text, base dir for resolving relative .include/.lib paths)."""
         netlist = args.get("netlist")
         netlist_path = args.get("netlist_path")
         if netlist and netlist_path:
             raise ToolExecutionError("Provide either 'netlist' or 'netlist_path', not both.")
         if netlist:
-            return str(netlist)
+            return str(netlist), self.workspace_dir
         if netlist_path:
             resolved = self._resolve_path(str(netlist_path))
             if not resolved.is_file():
                 raise ToolExecutionError(f"Netlist file not found: {resolved}")
-            return resolved.read_text(encoding="utf-8")
+            return resolved.read_text(encoding="utf-8"), resolved.parent
         raise ToolExecutionError("Either 'netlist' or 'netlist_path' must be provided.")
 
     def _handle_check_ngspice(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -273,30 +420,31 @@ class SpiceAgentServer:
         max_points = args.get("max_points")
         timeout = float(args.get("timeout", 30.0))
 
-        netlist = args.get("netlist")
-        netlist_path = args.get("netlist_path")
-        if netlist and netlist_path:
-            raise ToolExecutionError("Provide either 'netlist' or 'netlist_path', not both.")
+        if parameters is not None and not isinstance(parameters, dict):
+            raise ToolExecutionError("'parameters' must be an object mapping names to values.")
 
+        text, base_dir = self._load_netlist_text(args)
+        netlist_path = args.get("netlist_path")
+        filename = Path(str(netlist_path)).name if netlist_path else "circuit.cir"
         run_dir = self._new_run_dir("sim")
-        if netlist_path and not parameters:
-            resolved = self._resolve_path(str(netlist_path))
-            result = run_netlist_file(
-                resolved,
-                workdir=run_dir,
-                timeout=timeout,
-                ngspice_bin=self.ngspice_bin,
-            )
-        else:
-            text = self._load_netlist_text(args)
-            result = run_netlist(
-                text,
-                parameters=parameters,
-                workdir=run_dir,
-                timeout=timeout,
-                ngspice_bin=self.ngspice_bin,
-            )
-        return result.to_dict(include_data=include_data, max_points=max_points)
+        # The netlist is always copied into an isolated run directory; relative
+        # .include/.lib paths are rewritten against its original location.
+        result = run_netlist(
+            text,
+            parameters=parameters,
+            workdir=run_dir,
+            filename=filename,
+            timeout=timeout,
+            ngspice_bin=self.ngspice_bin,
+            include_base_dir=base_dir,
+        )
+        payload = result.to_dict(include_data=include_data, max_points=max_points)
+        sample_at = args.get("sample_at")
+        if sample_at is not None:
+            for plot, plot_payload in zip(result.plots, payload["plots"]):
+                if plot.n_points >= 2:
+                    plot_payload.update(sample_plot(plot, sample_at, args.get("sample_var")))
+        return payload
 
     def _handle_parse_raw_file(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_path = args.get("raw_path")
@@ -318,7 +466,7 @@ class SpiceAgentServer:
         parameters = args.get("parameters")
         if not isinstance(parameters, dict) or not parameters:
             raise ToolExecutionError("'parameters' must be a non-empty dictionary.")
-        text = self._load_netlist_text(args)
+        text, base_dir = self._load_netlist_text(args)
         run_dir = self._new_run_dir("sweep")
         sweep_result = run_parameter_sweep(
             text,
@@ -329,6 +477,7 @@ class SpiceAgentServer:
             workdir=run_dir,
             timeout=float(args.get("timeout", 30.0)),
             ngspice_bin=self.ngspice_bin,
+            include_base_dir=base_dir,
         )
         return sweep_result.to_dict()
 
@@ -390,16 +539,19 @@ class SpiceAgentServer:
                 "content": [{"type": "text", "text": f"Unknown tool: {name}"}],
             }
         try:
+            if arguments is not None and not isinstance(arguments, dict):
+                raise ToolExecutionError("Tool 'arguments' must be an object.")
             payload = handler(arguments or {})
             return {
                 "isError": False,
-                "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                # Compact JSON keeps large waveform payloads cheap for the client/model.
+                "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}],
                 "structuredContent": payload,
             }
         except Exception as exc:
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": str(exc)}],
+                "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
             }
 
     def read_resource(self, uri: str) -> dict[str, Any]:
@@ -421,68 +573,89 @@ class SpiceAgentServer:
             ]
         }
 
-    def handle_jsonrpc(self, request: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_message(self, message: Any) -> Any:
+        """Handle one decoded JSON-RPC message or batch; returns the response(s) or None."""
+        if isinstance(message, list):
+            if not message:
+                return _error_response(None, -32600, "Invalid Request: empty batch.")
+            responses = [r for r in (self.handle_jsonrpc(m) for m in message) if r is not None]
+            return responses or None
+        return self.handle_jsonrpc(message)
+
+    def handle_jsonrpc(self, request: Any) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 request and return a response dict (or None for notifications)."""
+        if not isinstance(request, dict):
+            return _error_response(None, -32600, "Invalid Request: expected a JSON object.")
+
         req_id = request.get("id")
         method = request.get("method")
-        params = request.get("params") or {}
 
-        # Notifications have no id and expect no response.
-        if req_id is None:
+        # Notifications (no id) and responses to server-initiated requests get no reply.
+        if "id" not in request or req_id is None:
             return None
+        if not isinstance(req_id, (str, int)) or isinstance(req_id, bool):
+            return _error_response(None, -32600, "Invalid Request: 'id' must be a string or integer.")
+        if not isinstance(method, str):
+            if "result" in request or "error" in request:
+                return None
+            return _error_response(req_id, -32600, "Invalid Request: missing 'method'.")
 
+        params = request.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return _error_response(req_id, -32602, "Invalid params: 'params' must be an object.")
+
+        try:
+            result = self._dispatch(method, params)
+        except JsonRpcError as exc:
+            return _error_response(req_id, exc.code, exc.message)
+        except Exception as exc:  # never let one request take the server down
+            return _error_response(req_id, -32603, f"Internal error: {type(exc).__name__}: {exc}")
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "initialize":
-            client_proto = params.get("protocolVersion") or MCP_PROTOCOL_VERSION
+            requested = params.get("protocolVersion")
+            negotiated = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
             return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": client_proto,
-                    "capabilities": {
-                        "tools": {"listChanged": False},
-                        "resources": {"listChanged": False},
-                    },
-                    "serverInfo": {
-                        "name": "spiceagent",
-                        "version": __version__,
-                    },
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"listChanged": False},
+                },
+                "serverInfo": {
+                    "name": "spiceagent",
+                    "version": __version__,
                 },
             }
 
         if method == "ping":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+            return {}
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _tool_definitions()}}
+            return {"tools": _tool_definitions()}
 
         if method == "tools/call":
-            tool_name = params.get("name", "")
-            arguments = params.get("arguments") or {}
-            return {"jsonrpc": "2.0", "id": req_id, "result": self.call_tool(tool_name, arguments)}
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or tool_name not in self._tool_handlers:
+                raise JsonRpcError(-32602, f"Unknown tool: {tool_name}")
+            return self.call_tool(tool_name, params.get("arguments"))
 
         if method == "resources/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"resources": _resource_definitions()},
-            }
+            return {"resources": _resource_definitions()}
+
+        if method == "resources/templates/list":
+            return {"resourceTemplates": []}
 
         if method == "resources/read":
             uri = params.get("uri", "")
             try:
-                return {"jsonrpc": "2.0", "id": req_id, "result": self.read_resource(uri)}
+                return self.read_resource(str(uri))
             except KeyError as exc:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32602, "message": str(exc)},
-                }
+                raise JsonRpcError(-32602, str(exc.args[0] if exc.args else exc)) from None
 
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
+        raise JsonRpcError(-32601, f"Method not found: {method}")
 
     def serve_stdio(
         self,
@@ -503,7 +676,10 @@ class SpiceAgentServer:
                 continue
 
             if stripped.lower().startswith(b"content-length:"):
-                content_length = int(stripped.split(b":", 1)[1].strip())
+                try:
+                    content_length = int(stripped.split(b":", 1)[1].strip())
+                except ValueError:
+                    continue
                 # Consume remaining headers until empty line
                 while True:
                     hdr = in_stream.readline()
@@ -516,14 +692,14 @@ class SpiceAgentServer:
                 framing = "line"
 
             try:
-                request = json.loads(body.decode("utf-8"))
-                response = self.handle_jsonrpc(request)
-            except json.JSONDecodeError as exc:
-                response = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                }
+                message = json.loads(body.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                response: Any = _error_response(None, -32700, f"Parse error: {exc}")
+            else:
+                try:
+                    response = self.handle_message(message)
+                except Exception as exc:  # pragma: no cover - last-resort guard
+                    response = _error_response(None, -32603, f"Internal error: {exc}")
 
             if response is not None:
                 encoded = json.dumps(response).encode("utf-8")
@@ -533,3 +709,7 @@ class SpiceAgentServer:
                 else:
                     out_stream.write(encoded + b"\n")
                 out_stream.flush()
+
+
+def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}

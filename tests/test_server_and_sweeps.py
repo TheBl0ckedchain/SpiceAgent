@@ -254,5 +254,177 @@ class ServerAndSweepsTests(unittest.TestCase):
         self.assertIn('"id": 99', raw_resp)
 
 
+    def test_mirror_sweep_uses_netlist_param_defaults_for_expected_ratio(self) -> None:
+        from spiceagent.testbenches import build_current_mirror_netlist
+
+        res = self.server.call_tool(
+            "run_parameter_sweep",
+            {
+                "netlist": build_current_mirror_netlist(w_ref="2u"),
+                "parameters": {"w_out": ["2u", "4u"]},
+                "analysis": "current_mirror",
+            },
+        )
+        self.assertFalse(res["isError"])
+        points = res["structuredContent"]["points"]
+        self.assertEqual([p["metrics"]["expected_ratio"] for p in points], [1.0, 2.0])
+        self.assertTrue(all(abs(p["metrics"]["ratio_error_pct"]) < 5.0 for p in points))
+
+    def test_mirror_ratio_param_warning_and_validation(self) -> None:
+        mirror = "* NMOS current mirror\n.param n=1 iref=20u w_ref=2u\n.end\n"
+        res = self.server.call_tool(
+            "run_parameter_sweep",
+            {"netlist": mirror, "parameters": {"n": [1, 2]}, "analysis": "current_mirror"},
+        )["structuredContent"]
+        # w_out is unknown here, so the ratio silently defaulting to 1 must be flagged.
+        self.assertTrue(all(p["metrics"]["expected_ratio_source"] == "default" for p in res["points"]))
+        self.assertIn("expected_ratio_param", res["points"][0]["metrics"]["warning"])
+        self.assertEqual(res["points"][0]["metrics"]["i_ref_source"], "netlist:iref")
+
+        res = self.server.call_tool(
+            "run_parameter_sweep",
+            {
+                "netlist": mirror,
+                "parameters": {"n": [1]},
+                "analysis": "current_mirror",
+                "metric_config": {"expected_ratio_param": "ratio"},
+            },
+        )["structuredContent"]
+        self.assertFalse(res["points"][0]["success"])
+        self.assertIn("known: iref, n, w_ref", res["points"][0]["errors"][-1])
+
+        res = self.server.call_tool(
+            "run_parameter_sweep",
+            {"netlist": mirror, "parameters": {"n": [1]}, "analysis": "current_mirror",
+             "metric_config": {"iout_var": "i(nope)"}},
+        )["structuredContent"]
+        self.assertIn("'i(nope)' not found", res["points"][0]["errors"][-1])
+
+    def test_sweep_best_point_criterion_and_bad_analysis(self) -> None:
+        res = self.server.call_tool(
+            "run_parameter_sweep",
+            {"netlist": "* inv\n.param wp=1u\n.end\n", "parameters": {"wp": [1e-6, 2e-6]},
+             "metric_config": {"sample_at": 0.9}},
+        )["structuredContent"]
+        self.assertIsNone(res["best_point"])
+        self.assertIsNone(res["best_point_criterion"])
+        sample = res["points"][0]["metrics"]["plots"][0]["samples"][0]
+        self.assertEqual(sample["at"], 0.9)
+        self.assertIsInstance(sample["v(out)"], float)
+
+        bad = self.server.call_tool(
+            "run_parameter_sweep",
+            {"netlist": "* inv\n.end\n", "parameters": {"wp": [1]}, "analysis": "inverter"},
+        )
+        self.assertTrue(bad["isError"])
+        self.assertIn("Unsupported sweep analysis mode", bad["content"][0]["text"])
+
+    def test_allow_path_extends_confinement(self) -> None:
+        with tempfile.TemporaryDirectory() as extra:
+            netlist = Path(extra) / "ok.cir"
+            netlist.write_text("* outside\n.end\n", encoding="utf-8")
+            server = SpiceAgentServer(
+                workspace_dir=self.workdir, ngspice_bin=str(self.fake_bin), allowed_paths=[extra]
+            )
+            ok = server.call_tool("run_spice_netlist", {"netlist_path": str(netlist)})
+            self.assertFalse(ok["isError"], ok["content"])
+            denied = server.call_tool("parse_raw_file", {"raw_path": "/etc/passwd"})
+            self.assertTrue(denied["isError"])
+            self.assertIn("--allow-path", denied["content"][0]["text"])
+
+    def test_tool_schema_documents_metric_config(self) -> None:
+        tools = {t["name"]: t for t in self.server.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
+        cfg = tools["run_parameter_sweep"]["inputSchema"]["properties"]["metric_config"]["properties"]
+        for key in ("iout_var", "iref_var", "expected_ratio_param", "nominal_vout", "sample_at", "target_v_m"):
+            self.assertIn(key, cfg)
+        self.assertIn("75%", cfg["nominal_vout"]["description"])
+        self.assertIn("sample_at", tools["run_spice_netlist"]["inputSchema"]["properties"])
+
+    def _serve_lines(self, lines: list[str]) -> list[object]:
+        stdin_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+        out_buf = io.BytesIO()
+        self.server.serve_stdio(stdin=io.BytesIO(stdin_bytes), stdout=out_buf)
+        return [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+
+    def test_malformed_and_batch_messages_do_not_kill_server(self) -> None:
+        responses = self._serve_lines(
+            [
+                "{not json",
+                json.dumps([1, 2]),
+                json.dumps("hello"),
+                json.dumps([]),
+                json.dumps([
+                    {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "id": 11, "method": "nope"},
+                ]),
+                json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": [1]}),
+                json.dumps({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "bogus"}}),
+                json.dumps({"jsonrpc": "2.0", "id": 14, "method": "resources/read", "params": {"uri": "x://y"}}),
+                json.dumps({"jsonrpc": "2.0", "id": 15, "result": {}}),
+                json.dumps({"jsonrpc": "2.0", "id": 16, "method": "ping"}),
+            ]
+        )
+        self.assertEqual(responses[0]["error"]["code"], -32700)
+        self.assertEqual([r["error"]["code"] for r in responses[1]], [-32600, -32600])
+        self.assertEqual(responses[2]["error"]["code"], -32600)
+        self.assertEqual(responses[3]["error"]["code"], -32600)
+        batch = responses[4]
+        self.assertEqual([r["id"] for r in batch], [10, 11])
+        self.assertEqual(batch[0]["result"], {})
+        self.assertEqual(batch[1]["error"]["code"], -32601)
+        self.assertEqual(responses[5]["error"]["code"], -32602)
+        self.assertEqual(responses[6]["error"]["code"], -32602)
+        self.assertIn("Unknown tool", responses[6]["error"]["message"])
+        self.assertEqual(responses[7]["error"]["code"], -32602)
+        # The client "response" (id 15, no method) gets no reply; the server is still alive.
+        self.assertEqual(responses[8], {"jsonrpc": "2.0", "id": 16, "result": {}})
+        self.assertEqual(len(responses), 9)
+
+    def test_protocol_version_negotiation(self) -> None:
+        def negotiate(version: object) -> str:
+            resp = self.server.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": version}}
+            )
+            return resp["result"]["protocolVersion"]
+
+        self.assertEqual(negotiate("2024-11-05"), "2024-11-05")
+        self.assertEqual(negotiate("2025-06-18"), "2025-06-18")
+        self.assertEqual(negotiate("1999-01-01"), "2025-06-18")
+        self.assertEqual(negotiate(None), "2025-06-18")
+
+    def test_paths_are_confined_to_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as outside:
+            outside_file = Path(outside) / "evil.cir"
+            outside_file.write_text("* outside\n.end\n", encoding="utf-8")
+            for path in (str(outside_file), f"../{Path(outside).name}/evil.cir"):
+                res = self.server.call_tool("run_spice_netlist", {"netlist_path": path})
+                self.assertTrue(res["isError"], path)
+                self.assertIn("outside the allowed directories", res["content"][0]["text"])
+            res = self.server.call_tool("parse_raw_file", {"raw_path": "/etc/passwd"})
+            self.assertTrue(res["isError"])
+            res = self.server.call_tool("analyze_cmos_inverter", {"include_path": "/etc/hosts"})
+            self.assertTrue(res["isError"])
+
+            permissive = SpiceAgentServer(
+                workspace_dir=self.workdir, ngspice_bin=str(self.fake_bin), allow_outside_workspace=True
+            )
+            res = permissive.call_tool("run_spice_netlist", {"netlist_path": str(outside_file)})
+            self.assertFalse(res["isError"])
+            self.assertTrue(res["structuredContent"]["success"])
+
+    def test_old_run_directories_are_pruned(self) -> None:
+        server = SpiceAgentServer(workspace_dir=self.workdir, ngspice_bin=str(self.fake_bin), max_runs=3)
+        for _ in range(6):
+            res = server.call_tool("run_spice_netlist", {"netlist": "* inv\n.end\n", "include_data": False})
+            self.assertTrue(res["structuredContent"]["success"])
+        run_dirs = [d for d in server.runs_dir.iterdir() if d.is_dir()]
+        self.assertEqual(len(run_dirs), 3)
+        # The directory of the latest run must survive pruning.
+        latest = Path(res["structuredContent"]["netlist_path"]).parent
+        self.assertTrue(latest.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()

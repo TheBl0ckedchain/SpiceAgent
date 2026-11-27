@@ -51,7 +51,7 @@ Mp out in vdd vdd {pmos_model} w={{wp}} l={{l_p}}
 Mn out in 0 0 {nmos_model} w={{wn}} l={{l_n}}
 Cload out 0 {{cload}}
 
-.dc Vin 0 {format_spice_value(vdd)} {format_spice_value(dc_step)}
+.dc Vin 0 {{vdd}} {format_spice_value(dc_step)}
 .save v(in) v(out)
 .end
 """
@@ -146,7 +146,7 @@ Vmeas out_m out 0
 
 {circuit_body.strip()}
 
-.dc Vout 0 {format_spice_value(vdd)} {format_spice_value(dc_step)}
+.dc Vout 0 {{vdd}} {format_spice_value(dc_step)}
 .save v(out) i(Vmeas)
 .end
 """
